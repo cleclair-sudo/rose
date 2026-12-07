@@ -8,6 +8,14 @@ Create a venv, install dependencies, then run:
   .venv\Scripts\python.exe compare_tags.py
 Run with --cli to use the command line instead of the roseCheck GUI.
 The GUI shows issue counts after each run; the workbook contains the details.
+GUI reports are named rOseChecker-YYYY-MM-DD_HH-MM-SS.xlsx automatically.
+Use the Field mappings tab to add, edit, or remove comparisons. Comma-separated
+field names are aliases: the first non-empty field found on each site is used.
+Mappings are saved beside this script in compare_fields.json, also used by --cli.
+The packaged app saves mappings and default reports in LocalAppData\roSeChecker.
+PastPerfect is the control: comparisons with no non-empty PastPerfect value are skipped.
+No Equivalent Field Found means PastPerfect has a value, but none of the configured
+CatalogIt aliases has a non-empty public value.
 PastPerfect blocks headless access, so the comparison opens a visible browser.
 CatalogIt records are read from its public API, without opening individual pages.
 An incomplete or invalid API response stops the run rather than reporting missing records.
@@ -16,15 +24,18 @@ An incomplete or invalid API response stops the run rather than reporting missin
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import sys
 import threading
 import time
 import tkinter as tk
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
 from typing import Callable
 from urllib.parse import quote, urlparse
 
@@ -42,16 +53,27 @@ CATALOGIT_API_URL = (
 )
 CATALOGIT_PAGE_SIZE = 100
 ROSE_IMAGE_PATH = Path(__file__).resolve().with_name("rosecheck_rose.png")
+FIELD_MAP_PATH = Path(__file__).resolve().with_name("compare_fields.json")
+PACKAGED = bool(getattr(sys, "frozen", False))
+APP_DATA_PATH = Path(
+    os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
+) / "roSeChecker"
+if PACKAGED:
+    FIELD_MAP_PATH = APP_DATA_PATH / "compare_fields.json"
+    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(
+        Path(__file__).resolve().parent / "browsers"
+    )
 ProgressCallback = Callable[[int | None, int | None, str], None]
+FieldMapping = tuple[str, tuple[str, ...], tuple[str, ...]]
 
 # Keep the mapped fields that are rendered on CatalogIt's public entry pages.
-FIELD_MAP = [
+FIELD_MAP: tuple[FieldMapping, ...] = (
     ("Object ID", ("Catalog Number", "Object ID", "Object No.", "Object #"),
      ("Object ID",)),
     ("Title", ("Title",), ("Title",)),
     ("Film Size", ("Film Size",), ("Dimension Notes",)),
     ("Collection", ("Collection",), ("Collection",)),
-]
+)
 
 HEADING_VALUES_SCRIPT = """
 () => Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,dt,th,label'))
@@ -70,7 +92,7 @@ HEADING_VALUES_SCRIPT = """
 ISSUE_CATEGORIES = (
     ("field_mismatch", "Field Mismatches"),
     ("missing_record", "Missing Records"),
-    ("field_not_exposed", "Fields Not Exposed"),
+    ("field_not_exposed", "No Equivalent Field Found"),
     ("ambiguous_match", "Ambiguous Matches"),
     ("scan_error", "Scan Errors"),
     ("invalid_record", "Invalid Records"),
@@ -124,6 +146,62 @@ def clean_object_id(value: str) -> str:
 
 def label_key(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", value.casefold())
+
+
+def field_mapping(name: str, pp_fields: str, ci_fields: str) -> FieldMapping:
+    name = compact(name)
+    pp_labels = tuple(compact(label) for label in pp_fields.split(",") if compact(label))
+    ci_labels = tuple(compact(label) for label in ci_fields.split(",") if compact(label))
+    if not label_key(name) or not pp_labels or not ci_labels:
+        raise ValueError("Enter a comparison name and at least one field for each site.")
+    if any(not label_key(label) for label in (*pp_labels, *ci_labels)):
+        raise ValueError("Field names must contain letters or numbers.")
+    return name, pp_labels, ci_labels
+
+
+def load_field_map() -> tuple[FieldMapping, ...]:
+    try:
+        text = FIELD_MAP_PATH.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return FIELD_MAP
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Cannot read saved field mappings: {error}") from error
+    if not isinstance(data, list) or not data:
+        raise ValueError("Saved field mappings must contain at least one comparison.")
+    mappings = []
+    for row in data:
+        if not isinstance(row, dict):
+            raise ValueError("Saved field mappings contain an invalid row.")
+        name = row.get("name")
+        pp_fields = row.get("pastperfect")
+        ci_fields = row.get("catalogit")
+        if (
+            not isinstance(name, str)
+            or not isinstance(pp_fields, str)
+            or not isinstance(ci_fields, str)
+        ):
+            raise ValueError("Saved field mappings contain invalid field names.")
+        mappings.append(field_mapping(name, pp_fields, ci_fields))
+    names = [label_key(row[0]) for row in mappings]
+    if len(set(names)) != len(names):
+        raise ValueError("Saved comparison names must be unique.")
+    return tuple(mappings)
+
+
+def save_field_map(mappings: tuple[FieldMapping, ...]) -> None:
+    data = [
+        {"name": name, "pastperfect": ", ".join(pp), "catalogit": ", ".join(ci)}
+        for name, pp, ci in mappings
+    ]
+    temp = FIELD_MAP_PATH.with_suffix(".json.tmp")
+    FIELD_MAP_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        temp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        temp.replace(FIELD_MAP_PATH)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def record_id(page: Page) -> str | None:
@@ -239,7 +317,57 @@ def catalogit_property(properties: dict[str, object], key: str) -> dict[str, obj
     return value
 
 
-def catalogit_record(entry: dict[str, object]) -> Record:
+def catalogit_value(prop: dict[str, object]) -> str:
+    if "value" in prop:
+        children = catalogit_property(prop, "value")
+        parts = []
+        for child in children.values():
+            if not isinstance(child, dict):
+                raise RuntimeError("CatalogIt returned invalid nested field data.")
+            text = catalogit_value(child)
+            label = child.get("label", "")
+            if text:
+                parts.append(f"{label}: {text}" if label else text)
+        return compact(" ".join(parts))
+    for key, value in prop.items():
+        if not key.startswith("value_") or value is None:
+            continue
+        if isinstance(value, dict):
+            value = next(
+                (item for name, item in value.items() if name.endswith("_value")),
+                None,
+            )
+            if value is None:
+                raise RuntimeError(
+                    f"CatalogIt field {prop.get('label', key)} has an unsupported value format."
+                )
+        if not isinstance(value, (str, int, float, bool)):
+            raise RuntimeError(f"CatalogIt field {prop.get('label', key)} has an invalid value.")
+        return compact(str(value))
+    return ""
+
+
+def catalogit_fields(
+    properties: dict[str, object], wanted: set[str], values: dict[str, str]
+) -> None:
+    for prop in properties.values():
+        if not isinstance(prop, dict):
+            raise RuntimeError("CatalogIt returned invalid field data.")
+        label = prop.get("label", "")
+        if not isinstance(label, str):
+            raise RuntimeError("CatalogIt returned an invalid field label.")
+        key = label_key(label)
+        if key in wanted:
+            text = catalogit_value(prop)
+            if text:
+                values.setdefault(key, text)
+        if "value" in prop:
+            catalogit_fields(catalogit_property(prop, "value"), wanted, values)
+
+
+def catalogit_record(
+    entry: dict[str, object], field_map: tuple[FieldMapping, ...] = FIELD_MAP
+) -> Record:
     slug = entry.get("slug")
     if not isinstance(slug, str) or not slug:
         raise RuntimeError("CatalogIt entry is missing its public URL slug.")
@@ -255,6 +383,8 @@ def catalogit_record(entry: dict[str, object]) -> Record:
         ("collection", reference, "reference_value"),
     )
     values: dict[str, str] = {}
+    wanted = {label_key(label) for _, _, labels in field_map for label in labels}
+    catalogit_fields(properties, wanted, values)
     for name, prop, key in fields:
         value = prop.get(key)
         if value is None:
@@ -269,7 +399,9 @@ def catalogit_record(entry: dict[str, object]) -> Record:
 
 
 def all_catalogit_entries(
-    page: Page, progress: ProgressCallback | None = None
+    page: Page,
+    progress: ProgressCallback | None = None,
+    field_map: tuple[FieldMapping, ...] = FIELD_MAP,
 ) -> list[Record]:
     records: dict[str, Record] = {}
     seen_cursors: set[str] = set()
@@ -320,7 +452,7 @@ def all_catalogit_entries(
         for entry in results:
             if not isinstance(entry, dict):
                 raise RuntimeError("CatalogIt returned an invalid entry.")
-            record = catalogit_record(entry)
+            record = catalogit_record(entry, field_map)
             records[record.url] = record
         entries_read += len(results)
 
@@ -421,32 +553,40 @@ def all_pastperfect_record_index(page: Page) -> dict[str, list[str]]:
 def mapped_value(record: Record, aliases: tuple[str, ...]) -> str | None:
     for alias in aliases:
         value = record.values.get(label_key(alias))
-        if value is not None:
+        if value is not None and compact(value):
             return value
     return None
 
 
 def compare_records(
-    object_id: str, pastperfect: Record, catalogit: Record
+    object_id: str,
+    pastperfect: Record,
+    catalogit: Record,
+    field_map: tuple[FieldMapping, ...] = FIELD_MAP,
 ) -> tuple[str | None, list[OutputRow]]:
     differences = []
     output_rows = []
-    for name, pp_labels, ci_labels in FIELD_MAP:
+    for name, pp_labels, ci_labels in field_map:
         pp_value = mapped_value(pastperfect, pp_labels)
+        if pp_value is None:
+            continue
         ci_value = mapped_value(catalogit, ci_labels)
-        if pp_value is None or ci_value is None:
+        if ci_value is None:
             output_rows.append(
                 OutputRow(
                     category="field_not_exposed",
                     object_id=object_id,
                     field=name,
-                    status="NOT EXPOSED",
+                    status="NO EQUIVALENT FIELD FOUND",
                     pastperfect_title=pastperfect.title,
                     catalogit_title=catalogit.title,
-                    pastperfect_value=pp_value or "",
-                    catalogit_value=ci_value or "",
+                    pastperfect_value=pp_value,
                     pastperfect_url=pastperfect.url,
                     catalogit_url=catalogit.url,
+                    details=(
+                        "PastPerfect has a value, but no matching CatalogIt field "
+                        f"has a non-empty public value. CatalogIt aliases: {', '.join(ci_labels)}"
+                    ),
                 )
             )
             continue
@@ -496,7 +636,9 @@ def report_progress(
 
 
 def report_all_records(
-    page: Page, progress: ProgressCallback | None = None
+    page: Page,
+    progress: ProgressCallback | None = None,
+    field_map: tuple[FieldMapping, ...] = FIELD_MAP,
 ) -> tuple[int, list[str], list[OutputRow]]:
     report_progress(progress, None, None, "Finding PastPerfect records…")
     print("Finding all PastPerfect records...")
@@ -506,7 +648,7 @@ def report_all_records(
 
     report_progress(progress, None, None, "Finding CatalogIt entries…")
     print("Finding all CatalogIt entries...")
-    catalogit_entries = all_catalogit_entries(page, progress)
+    catalogit_entries = all_catalogit_entries(page, progress, field_map)
     print(f"Read {len(catalogit_entries)} CatalogIt entries from the public API.")
 
     total_work = pastperfect_total
@@ -619,7 +761,7 @@ def report_all_records(
                 continue
             unmatched_ci.remove(ci_record)
             mismatch, mismatch_rows = compare_records(
-                clean_object_id(pp_record.values["objectid"]), pp_record, ci_record
+                clean_object_id(pp_record.values["objectid"]), pp_record, ci_record, field_map
             )
             if mismatch:
                 differences.append(mismatch)
@@ -778,6 +920,7 @@ def write_xlsx(output_path: str, rows: list[OutputRow], checked: int) -> None:
     for cell in summary_sheet[7]:
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="365F91")
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     workbook.save(output_path)
 
 
@@ -813,6 +956,7 @@ def run_comparison(
     object_ids: list[str],
     output_xlsx: str,
     progress: ProgressCallback | None = None,
+    field_map: tuple[FieldMapping, ...] = FIELD_MAP,
 ) -> tuple[int, str, int, dict[str, int]]:
     differences = []
     output_rows = []
@@ -835,12 +979,12 @@ def run_comparison(
             page = browser.new_page()
             if not object_ids:
                 checked, differences, output_rows = report_all_records(
-                    page, update_progress
+                    page, update_progress, field_map
                 )
                 print(f"\nFinished: {checked} unique Object IDs checked.")
             else:
                 checked = len(object_ids)
-                catalog_records = all_catalogit_entries(page, update_progress)
+                catalog_records = all_catalogit_entries(page, update_progress, field_map)
                 update_progress(0, checked, "Checking selected Object IDs…")
                 for index, object_id in enumerate(object_ids, start=1):
                     object_id = clean_object_id(object_id)
@@ -855,7 +999,7 @@ def run_comparison(
                             page, object_id, "catalogit", catalog_records=catalog_records
                         )
                         mismatch, mismatch_rows = compare_records(
-                            object_id, pastperfect, catalogit
+                            object_id, pastperfect, catalogit, field_map
                         )
                         if mismatch:
                             differences.append(mismatch)
@@ -943,6 +1087,141 @@ def format_duration(seconds: float) -> str:
     return f"{seconds_part}s"
 
 
+def build_mapping_table(
+    parent: ttk.Frame, mappings: tuple[FieldMapping, ...]
+) -> Callable[[], tuple[FieldMapping, ...]]:
+    current = mappings
+    parent.columnconfigure(0, weight=1)
+    parent.rowconfigure(1, weight=1)
+    ttk.Label(
+        parent,
+        text=(
+            "Separate aliases with commas, in priority order. The first non-empty field is used.\n"
+            "Use the field labels shown on each site. Records are still matched by Object ID.\n"
+            "Example: Print Size | Print Size | Size, Dimensions, Dimension Notes"
+        ),
+        style="Rose.TLabel",
+        wraplength=720,
+    ).grid(row=0, column=0, sticky="w", pady=(0, 14))
+    table_frame = ttk.Frame(parent, style="Rose.TFrame")
+    table_frame.grid(row=1, column=0, sticky="nsew")
+    table_frame.columnconfigure(0, weight=1)
+    table_frame.rowconfigure(0, weight=1)
+    table = ttk.Treeview(
+        table_frame, columns=("name", "pastperfect", "catalogit"),
+        show="headings", selectmode="browse", height=6,
+    )
+    for key, label in (
+        ("name", "Comparison name"),
+        ("pastperfect", "PastPerfect fields"),
+        ("catalogit", "CatalogIt fields"),
+    ):
+        table.heading(key, text=label)
+        table.column(key, width=220, minwidth=100)
+    table.grid(row=0, column=0, sticky="nsew")
+    scroll = ttk.Scrollbar(table_frame, orient="vertical", command=table.yview)
+    scroll.grid(row=0, column=1, sticky="ns")
+    table.configure(yscrollcommand=scroll.set)
+
+    editor = ttk.Frame(parent, style="Rose.TFrame")
+    editor.grid(row=2, column=0, sticky="ew", pady=(14, 0))
+    editor.columnconfigure(1, weight=1)
+    cells = [tk.StringVar(master=parent) for _ in range(3)]
+    for index, label in enumerate(
+        ("Comparison name", "PastPerfect aliases", "CatalogIt aliases")
+    ):
+        ttk.Label(editor, text=label, style="Rose.TLabel").grid(
+            row=index, column=0, sticky="w", padx=(0, 12), pady=4
+        )
+        ttk.Entry(editor, textvariable=cells[index]).grid(
+            row=index, column=1, sticky="ew", pady=4
+        )
+    notice = tk.StringVar(value="Add or update a row to save it. Changes apply to the next run.")
+    ttk.Label(parent, textvariable=notice, style="Rose.TLabel", wraplength=720).grid(
+        row=4, column=0, sticky="w", pady=(12, 0)
+    )
+
+    def refresh() -> None:
+        table.delete(*table.get_children())
+        for index, (name, pp, ci) in enumerate(current):
+            table.insert(
+                "", "end", iid=str(index), values=(name, ", ".join(pp), ", ".join(ci))
+            )
+
+    def select_row(event: tk.Event) -> None:
+        selected = table.selection()
+        if not selected:
+            return
+        name, pp, ci = current[int(selected[0])]
+        for cell, text in zip(cells, (name, ", ".join(pp), ", ".join(ci))):
+            cell.set(text)
+
+    def commit(rows: list[FieldMapping]) -> None:
+        nonlocal current
+        names = [label_key(row[0]) for row in rows]
+        if not rows:
+            messagebox.showerror("Field mappings", "Keep at least one comparison.", parent=parent)
+            return
+        if len(set(names)) != len(names):
+            messagebox.showerror(
+                "Field mappings", "Use a unique comparison name for each row.", parent=parent
+            )
+            return
+        updated = tuple(rows)
+        try:
+            save_field_map(updated)
+        except OSError as error:
+            messagebox.showerror(
+                "Field mappings", f"Could not save field mappings: {error}", parent=parent
+            )
+            return
+        current = updated
+        refresh()
+        for cell in cells:
+            cell.set("")
+        notice.set("Saved. These comparisons will be used for the next run.")
+
+    def apply_row(update: bool) -> None:
+        selected = table.selection()
+        if update and not selected:
+            messagebox.showerror("Field mappings", "Select a row to update.", parent=parent)
+            return
+        try:
+            row = field_mapping(*(cell.get() for cell in cells))
+        except ValueError as error:
+            messagebox.showerror("Field mappings", str(error), parent=parent)
+            return
+        rows = list(current)
+        if update:
+            rows[int(selected[0])] = row
+        else:
+            rows.append(row)
+        commit(rows)
+
+    def remove_row() -> None:
+        selected = table.selection()
+        if not selected:
+            messagebox.showerror("Field mappings", "Select a row to remove.", parent=parent)
+            return
+        rows = list(current)
+        del rows[int(selected[0])]
+        commit(rows)
+
+    actions = ttk.Frame(parent, style="Rose.TFrame")
+    actions.grid(row=3, column=0, sticky="e", pady=(12, 0))
+    for text, command in (
+        ("Add row", lambda: apply_row(False)),
+        ("Update selected", lambda: apply_row(True)),
+        ("Remove selected", remove_row),
+    ):
+        ttk.Button(actions, text=text, command=command, style="Rose.TButton").pack(
+            side="left", padx=(8, 0)
+        )
+    table.bind("<<TreeviewSelect>>", select_row)
+    refresh()
+    return lambda: current
+
+
 def launch_gui(output_path: str, initial_ids: list[str]) -> None:
     splash = tk.Tk()
     splash.overrideredirect(True)
@@ -981,8 +1260,14 @@ def launch_gui(output_path: str, initial_ids: list[str]) -> None:
     root = tk.Tk()
     root.title("roSeChecker")
     root.configure(bg="#fffaf8")
-    root.geometry("700x620")
-    root.minsize(620, 380)
+    root.geometry("820x680")
+    root.minsize(700, 620)
+    try:
+        mappings = load_field_map()
+    except (OSError, ValueError) as error:
+        messagebox.showerror("Field mappings", str(error), parent=root)
+        root.destroy()
+        return
 
     style = ttk.Style(root)
     style.configure("Rose.TFrame", background="#fffaf8")
@@ -1000,8 +1285,13 @@ def launch_gui(output_path: str, initial_ids: list[str]) -> None:
     )
     style.configure("Rose.TButton", font=("Segoe UI", 10), padding=(12, 7))
 
-    frame = ttk.Frame(root, padding=28, style="Rose.TFrame")
-    frame.pack(fill="both", expand=True)
+    tabs = ttk.Notebook(root)
+    tabs.pack(fill="both", expand=True)
+    frame = ttk.Frame(tabs, padding=28, style="Rose.TFrame")
+    tabs.add(frame, text="Comparison")
+    mapping_tab = ttk.Frame(tabs, padding=28, style="Rose.TFrame")
+    tabs.add(mapping_tab, text="Field mappings")
+    get_mappings = build_mapping_table(mapping_tab, mappings)
     frame.columnconfigure(0, weight=1)
 
     header = ttk.Frame(frame, style="Rose.TFrame")
@@ -1031,33 +1321,10 @@ def launch_gui(output_path: str, initial_ids: list[str]) -> None:
 
     ttk.Label(
         frame,
-        text="Excel report",
+        text=f"Reports save automatically in:\n{Path(output_path).parent.resolve()}",
         style="Rose.TLabel",
-    ).grid(row=4, column=0, sticky="w", pady=(18, 6))
-    output_row = ttk.Frame(frame, style="Rose.TFrame")
-    output_row.grid(row=5, column=0, sticky="ew")
-    output_row.columnconfigure(0, weight=1)
-    output_var = tk.StringVar(value=output_path)
-    output_entry = ttk.Entry(output_row, textvariable=output_var)
-    output_entry.grid(row=0, column=0, sticky="ew")
-
-    def browse_output() -> None:
-        selected = filedialog.asksaveasfilename(
-            parent=root,
-            title="Save roseCheck report",
-            initialfile=Path(output_var.get()).name or "compare_tags_results.xlsx",
-            defaultextension=".xlsx",
-            filetypes=(("Excel workbooks", "*.xlsx"), ("All files", "*.*")),
-        )
-        if selected:
-            output_var.set(selected)
-
-    ttk.Button(
-        output_row,
-        text="Browse…",
-        command=browse_output,
-        style="Rose.TButton",
-    ).grid(row=0, column=1, padx=(8, 0))
+        wraplength=720,
+    ).grid(row=4, column=0, sticky="w", pady=(18, 0))
 
     status_var = tk.StringVar(value="Ready")
     ttk.Label(
@@ -1065,11 +1332,11 @@ def launch_gui(output_path: str, initial_ids: list[str]) -> None:
         textvariable=status_var,
         style="Rose.TLabel",
         wraplength=620,
-    ).grid(row=6, column=0, sticky="w", pady=(20, 8))
+    ).grid(row=5, column=0, sticky="w", pady=(20, 8))
     progress = ttk.Progressbar(frame, mode="indeterminate", maximum=1)
-    progress.grid(row=7, column=0, sticky="ew")
+    progress.grid(row=6, column=0, sticky="ew")
     progress_info = ttk.Frame(frame, style="Rose.TFrame")
-    progress_info.grid(row=8, column=0, sticky="ew", pady=(5, 0))
+    progress_info.grid(row=7, column=0, sticky="ew", pady=(5, 0))
     percent_var = tk.StringVar(value="—")
     eta_var = tk.StringVar(value="Estimated time remaining: —")
     ttk.Label(progress_info, textvariable=percent_var, style="Rose.TLabel").pack(
@@ -1080,9 +1347,9 @@ def launch_gui(output_path: str, initial_ids: list[str]) -> None:
     )
 
     buttons = ttk.Frame(frame, style="Rose.TFrame")
-    buttons.grid(row=9, column=0, sticky="e", pady=(20, 0))
+    buttons.grid(row=8, column=0, sticky="e", pady=(20, 0))
     results_frame = ttk.Frame(frame, style="Rose.TFrame")
-    results_frame.grid(row=10, column=0, sticky="ew", pady=(12, 0))
+    results_frame.grid(row=9, column=0, sticky="ew", pady=(12, 0))
     results_frame.columnconfigure(0, weight=1)
     results_frame.columnconfigure(1, weight=1)
     results_title = tk.StringVar()
@@ -1188,18 +1455,13 @@ def launch_gui(output_path: str, initial_ids: list[str]) -> None:
         if is_running:
             return
 
-        output_file = output_var.get().strip()
-        if not output_file.lower().endswith(".xlsx"):
-            messagebox.showerror(
-                "roseCheck",
-                "Choose an output filename ending in .xlsx.",
-                parent=root,
-            )
-            return
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        output_file = str(Path(output_path).with_name(f"rOseChecker-{stamp}.xlsx"))
 
         object_ids = [
             value for value in re.split(r"[,;\s]+", ids_entry.get().strip()) if value
         ]
+        run_mappings = get_mappings()
         is_running = True
         results_frame.grid_remove()
         run_button.configure(state="disabled")
@@ -1220,7 +1482,7 @@ def launch_gui(output_path: str, initial_ids: list[str]) -> None:
 
         def work() -> None:
             run_results.put(
-                run_comparison(object_ids, output_file, queue_progress)
+                run_comparison(object_ids, output_file, queue_progress, run_mappings)
             )
 
         threading.Thread(target=work, daemon=True).start()
@@ -1255,7 +1517,11 @@ def launch_gui(output_path: str, initial_ids: list[str]) -> None:
 
 def main() -> int:
     args = parse_args()
-    output_path = args.output_xlsx or "compare_tags_results.xlsx"
+    default_output = (
+        str(APP_DATA_PATH / "reports" / "compare_tags_results.xlsx")
+        if PACKAGED else "compare_tags_results.xlsx"
+    )
+    output_path = args.output_xlsx or default_output
     cli_requested = (
         args.cli
         or bool(args.object_ids)
@@ -1264,7 +1530,12 @@ def main() -> int:
     if args.gui or not cli_requested:
         launch_gui(output_path, args.object_ids)
         return 0
-    code, _, _, _ = run_comparison(args.object_ids, output_path)
+    try:
+        mappings = load_field_map()
+    except (OSError, ValueError) as error:
+        print(f"Could not load field mappings: {error}", file=sys.stderr)
+        return 2
+    code, _, _, _ = run_comparison(args.object_ids, output_path, field_map=mappings)
     return code
 
 
