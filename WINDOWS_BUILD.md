@@ -32,3 +32,9 @@ From this folder in PowerShell:
 
 Distribute only `dist\roSeChecker.exe`. Chromium's bundled license files are
 included in the executable.
+
+## GitHub releases
+
+Pushing a version tag such as `v0.05` starts the Windows build and publishes
+`roSeChecker.exe` as a GitHub release. The release title is derived from the
+tag (for example, `Version 0.05`).

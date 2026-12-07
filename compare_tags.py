@@ -317,15 +317,27 @@ def catalogit_property(properties: dict[str, object], key: str) -> dict[str, obj
     return value
 
 
+def catalogit_value_children(prop: dict[str, object]) -> list[object]:
+    value = prop["value"]
+    if isinstance(value, dict):
+        return list(value.values())
+    if isinstance(value, list):
+        return value
+    raise RuntimeError("CatalogIt returned an invalid value property.")
+
+
 def catalogit_value(prop: dict[str, object]) -> str:
     if "value" in prop:
-        children = catalogit_property(prop, "value")
         parts = []
-        for child in children.values():
+        for child in catalogit_value_children(prop):
             if not isinstance(child, dict):
                 raise RuntimeError("CatalogIt returned invalid nested field data.")
-            text = catalogit_value(child)
-            label = child.get("label", "")
+            if "label" in child or any(key.startswith("value_") for key in child):
+                text = catalogit_value(child)
+                label = child.get("label", "")
+            else:
+                text = catalogit_value({"value": child})
+                label = ""
             if text:
                 parts.append(f"{label}: {text}" if label else text)
         return compact(" ".join(parts))
@@ -362,7 +374,16 @@ def catalogit_fields(
             if text:
                 values.setdefault(key, text)
         if "value" in prop:
-            catalogit_fields(catalogit_property(prop, "value"), wanted, values)
+            children = prop["value"]
+            if isinstance(children, dict):
+                catalogit_fields(children, wanted, values)
+            elif isinstance(children, list):
+                for child in children:
+                    if not isinstance(child, dict):
+                        raise RuntimeError("CatalogIt returned invalid nested field data.")
+                    catalogit_fields(child, wanted, values)
+            else:
+                raise RuntimeError("CatalogIt returned an invalid value property.")
 
 
 def catalogit_record(
